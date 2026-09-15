@@ -401,3 +401,254 @@ def vial_placed_on_rack_termination(
 
     return confirmed
 
+
+def any_object_grasped(
+    env: ManagerBasedRLEnv,
+    contact_sensor_cfg: SceneEntityCfg,
+    objects: list[str],
+    min_height: float = 0.01,
+    warmup_steps: int = 30,
+    force_threshold: float = 0.1,
+) -> torch.Tensor:
+    """Check if any named rigid object is currently grasped by the gripper.
+
+    Same hysteresis as ``any_vial_grasped``, but keyed independently so bottle
+    and vial scenes can coexist without sharing grasp state.
+    """
+    num_envs = env.num_envs
+    device = env.device
+
+    if not hasattr(any_object_grasped, "_prev_grasped"):
+        any_object_grasped._prev_grasped = torch.zeros(num_envs, dtype=torch.bool, device=device)
+    if not hasattr(any_object_grasped, "_is_holding"):
+        any_object_grasped._is_holding = torch.zeros(num_envs, dtype=torch.bool, device=device)
+
+    current_step = env.episode_length_buf
+    in_warmup = current_step < warmup_steps
+
+    just_reset = current_step <= 1
+    any_object_grasped._is_holding[just_reset] = False
+    any_object_grasped._prev_grasped[just_reset] = False
+
+    contact_sensor: ContactSensor = env.scene[contact_sensor_cfg.name]
+    contact_forces = contact_sensor.data.force_matrix_w
+    contact_force_norm = torch.linalg.vector_norm(contact_forces, dim=-1)
+    contact_per_filter = contact_force_norm.sum(dim=1)
+
+    any_contact = torch.zeros(num_envs, dtype=torch.bool, device=device)
+    new_grasp = torch.zeros(num_envs, dtype=torch.bool, device=device)
+
+    for obj_idx, obj_name in enumerate(objects):
+        obj: RigidObject = env.scene[obj_name]
+        obj_z = obj.data.root_pos_w[:, 2]
+        has_contact = contact_per_filter[:, obj_idx] > force_threshold
+        is_lifted = obj_z > min_height
+        any_contact = any_contact | has_contact
+        new_grasp = new_grasp | (has_contact & is_lifted & (~any_object_grasped._is_holding))
+
+    was_holding = any_object_grasped._is_holding.clone()
+    any_object_grasped._is_holding = (was_holding & any_contact) | new_grasp
+    is_grasped = any_object_grasped._is_holding & (~in_warmup)
+
+    prev = any_object_grasped._prev_grasped
+    just_grasped = is_grasped & (~prev)
+    just_released = (~is_grasped) & prev
+    if just_grasped.any():
+        print(f"[GRASP] Object grasped in env(s): {torch.where(just_grasped)[0].tolist()}")
+    if just_released.any():
+        print(f"[RELEASE] Object released in env(s): {torch.where(just_released)[0].tolist()}")
+
+    any_object_grasped._prev_grasped = is_grasped.clone()
+    return is_grasped.float().unsqueeze(-1)
+
+
+def object_placed_on_target(
+    env: ManagerBasedRLEnv,
+    contact_sensor_cfg: SceneEntityCfg,
+    objects: list[str],
+    target_name: str,
+    warmup_steps: int = 30,
+    grasp_history_window: int = 20,
+    force_threshold: float = 2.0,
+    local_x_min: float = 0.0,
+    local_x_max: float = 0.2,
+    local_y_min: float = 0.0,
+    local_y_max: float = 0.16,
+    local_z_min: float = 0.05,
+    local_z_max: float = 0.16,
+    vertical_threshold: float = 0.7,
+) -> torch.Tensor:
+    """Check if a grasped object was released onto a target (e.g. tray).
+
+    Placement requires: past warmup, roughly vertical, inside the target's
+    local AABB, recently grasped, and currently released.
+    """
+    num_envs = env.num_envs
+    device = env.device
+    num_objects = len(objects)
+
+    if not hasattr(object_placed_on_target, "_grasp_history"):
+        object_placed_on_target._grasp_history = torch.zeros(
+            num_envs, num_objects, grasp_history_window, dtype=torch.bool, device=device
+        )
+        object_placed_on_target._history_idx = 0
+        object_placed_on_target._prev_placed = torch.zeros(num_envs, dtype=torch.bool, device=device)
+        object_placed_on_target._placed_flags = torch.zeros(
+            num_envs, num_objects, dtype=torch.bool, device=device
+        )
+
+    current_step = env.episode_length_buf
+    in_warmup = current_step < warmup_steps
+    just_reset = current_step <= 1
+    if just_reset.any():
+        object_placed_on_target._grasp_history[just_reset] = False
+        object_placed_on_target._prev_placed[just_reset] = False
+        object_placed_on_target._placed_flags[just_reset] = False
+
+    contact_sensor: ContactSensor = env.scene[contact_sensor_cfg.name]
+    contact_forces = contact_sensor.data.force_matrix_w
+    contact_force_norm = torch.linalg.vector_norm(contact_forces, dim=-1)
+    contact_per_filter = contact_force_norm.sum(dim=1)
+
+    target_obj: RigidObject = env.scene[target_name]
+    target_pos_w = target_obj.data.root_pos_w
+    target_quat_inv = math_utils.quat_inv(target_obj.data.root_quat_w)
+
+    unit_z = torch.zeros(num_envs, 3, device=device)
+    unit_z[:, 2] = 1.0
+
+    for obj_idx, obj_name in enumerate(objects):
+        obj: RigidObject = env.scene[obj_name]
+        grasped_now = contact_per_filter[:, obj_idx] > force_threshold
+        object_placed_on_target._grasp_history[:, obj_idx, object_placed_on_target._history_idx] = grasped_now
+        was_grasped_recently = object_placed_on_target._grasp_history[:, obj_idx, :].any(dim=1)
+
+        up_world = math_utils.quat_apply(obj.data.root_quat_w, unit_z)
+        is_vertical = torch.abs(up_world[:, 2]) > vertical_threshold
+
+        pos_local = math_utils.quat_apply(target_quat_inv, obj.data.root_pos_w - target_pos_w)
+        position_ok = (
+            (pos_local[:, 0] >= local_x_min)
+            & (pos_local[:, 0] <= local_x_max)
+            & (pos_local[:, 1] >= local_y_min)
+            & (pos_local[:, 1] <= local_y_max)
+            & (pos_local[:, 2] >= local_z_min)
+            & (pos_local[:, 2] <= local_z_max)
+        )
+
+        newly_placed = (
+            is_vertical
+            & position_ok
+            & was_grasped_recently
+            & (~grasped_now)
+            & (~in_warmup)
+            & (~object_placed_on_target._placed_flags[:, obj_idx])
+        )
+        if newly_placed.any():
+            print(f"[PLACE] {obj_name} placed on {target_name} in env(s): {torch.where(newly_placed)[0].tolist()}")
+            object_placed_on_target._placed_flags[:, obj_idx] = (
+                object_placed_on_target._placed_flags[:, obj_idx] | newly_placed
+            )
+
+    object_placed_on_target._history_idx = (
+        object_placed_on_target._history_idx + 1
+    ) % grasp_history_window
+
+    any_placed = object_placed_on_target._placed_flags.any(dim=1) & (~in_warmup)
+    object_placed_on_target._prev_placed = any_placed.clone()
+    return any_placed.float().unsqueeze(-1)
+
+
+def object_placed_on_target_termination(
+    env: ManagerBasedRLEnv,
+    contact_sensor_cfg: SceneEntityCfg,
+    objects: list[str],
+    target_name: str,
+    warmup_steps: int = 30,
+    grasp_history_window: int = 20,
+    force_threshold: float = 2.0,
+    local_x_min: float = 0.0,
+    local_x_max: float = 0.2,
+    local_y_min: float = 0.0,
+    local_y_max: float = 0.16,
+    local_z_min: float = 0.05,
+    local_z_max: float = 0.16,
+    vertical_threshold: float = 0.7,
+    confirm_steps: int = 25,
+) -> torch.Tensor:
+    """Terminate after the object stays placed on the target for confirm_steps."""
+    num_envs = env.num_envs
+    device = env.device
+
+    result = object_placed_on_target(
+        env=env,
+        contact_sensor_cfg=contact_sensor_cfg,
+        objects=objects,
+        target_name=target_name,
+        warmup_steps=warmup_steps,
+        grasp_history_window=grasp_history_window,
+        force_threshold=force_threshold,
+        local_x_min=local_x_min,
+        local_x_max=local_x_max,
+        local_y_min=local_y_min,
+        local_y_max=local_y_max,
+        local_z_min=local_z_min,
+        local_z_max=local_z_max,
+        vertical_threshold=vertical_threshold,
+    )
+    trigger = result.squeeze(-1).bool()
+
+    if not hasattr(env, "_place_success_counter"):
+        env._place_success_counter = torch.zeros(num_envs, dtype=torch.long, device=device)
+        env._place_confirm_active = torch.zeros(num_envs, dtype=torch.bool, device=device)
+
+    env._place_success_counter[env.episode_length_buf <= 1] = 0
+    env._place_confirm_active[env.episode_length_buf <= 1] = False
+
+    newly_triggered = trigger & (~env._place_confirm_active)
+    if newly_triggered.any():
+        env._place_confirm_active[newly_triggered] = True
+        env._place_success_counter[newly_triggered] = 0
+
+    still_valid = torch.zeros(num_envs, dtype=torch.bool, device=device)
+    if env._place_confirm_active.any() and hasattr(object_placed_on_target, "_placed_flags"):
+        contact_sensor: ContactSensor = env.scene[contact_sensor_cfg.name]
+        contact_forces = contact_sensor.data.force_matrix_w
+        contact_force_norm = torch.linalg.vector_norm(contact_forces, dim=-1)
+        contact_per_filter = contact_force_norm.sum(dim=1)
+
+        target_obj: RigidObject = env.scene[target_name]
+        target_pos_w = target_obj.data.root_pos_w
+        target_quat_inv = math_utils.quat_inv(target_obj.data.root_quat_w)
+        unit_z = torch.zeros(num_envs, 3, device=device)
+        unit_z[:, 2] = 1.0
+
+        for obj_idx, obj_name in enumerate(objects):
+            was_placed = object_placed_on_target._placed_flags[:, obj_idx]
+            if not was_placed.any():
+                continue
+            obj: RigidObject = env.scene[obj_name]
+            grasped_now = contact_per_filter[:, obj_idx] > force_threshold
+            up_world = math_utils.quat_apply(obj.data.root_quat_w, unit_z)
+            is_vertical = torch.abs(up_world[:, 2]) > vertical_threshold
+            pos_local = math_utils.quat_apply(target_quat_inv, obj.data.root_pos_w - target_pos_w)
+            position_ok = (
+                (pos_local[:, 0] >= local_x_min)
+                & (pos_local[:, 0] <= local_x_max)
+                & (pos_local[:, 1] >= local_y_min)
+                & (pos_local[:, 1] <= local_y_max)
+                & (pos_local[:, 2] >= local_z_min)
+                & (pos_local[:, 2] <= local_z_max)
+            )
+            still_valid = still_valid | (
+                was_placed & is_vertical & position_ok & (~grasped_now)
+            )
+
+    env._place_success_counter = torch.where(
+        env._place_confirm_active & still_valid,
+        env._place_success_counter + 1,
+        torch.zeros_like(env._place_success_counter),
+    )
+    env._place_confirm_active[env._place_success_counter == 0] = False
+    return env._place_success_counter >= confirm_steps
+
