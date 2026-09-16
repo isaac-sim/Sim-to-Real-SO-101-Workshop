@@ -238,6 +238,9 @@ _build
 # Pre-Trained Checkpoints
 /.pretrained_checkpoints/
 
+# Local GR00T / Isaac Lab checkpoints (very large; keep on disk, do not push)
+/models/
+
 # Teleop Recorded Dataset
 /datasets/
 

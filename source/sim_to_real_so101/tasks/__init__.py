@@ -95,3 +95,39 @@ gym.register(
     },
 )
 
+gym.register(
+    id="Lerobot-So101-Teleop-Bottle-To-Tray",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.bottle_to_tray_env_cfg:BottleToTrayEnvCfg",
+    },
+)
+
+gym.register(
+    id="Lerobot-So101-Teleop-Bottle-To-Tray-DR",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.bottle_to_tray_env_cfg:BottleToTrayDREnvCfg",
+    },
+)
+
+gym.register(
+    id="Lerobot-So101-Teleop-Bottle-To-Tray-Eval",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.bottle_to_tray_env_cfg:BottleToTrayEvalEnvCfg",
+    },
+)
+
+gym.register(
+    id="Lerobot-So101-Teleop-Bottle-To-Tray-DR-Eval",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.bottle_to_tray_env_cfg:BottleToTrayEvalDREnvCfg",
+    },
+)
+

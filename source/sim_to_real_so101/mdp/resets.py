@@ -381,3 +381,77 @@ def reset_vials_rack(
             _, _ = random_asset_pose(env, env_ids, v, pose_range_z_fixed, pos_offset)
             zero_velocity = torch.zeros((len(env_ids), 6), device=v.device)
             v.write_root_velocity_to_sim(zero_velocity, env_ids=env_ids)
+
+
+def _lift_oriented_aabb_onto_plane(
+        positions: torch.Tensor,
+        orientations: torch.Tensor,
+        aabb_min: tuple[float, float, float],
+        aabb_max: tuple[float, float, float],
+        plane_z: float,
+) -> torch.Tensor:
+    """Raise origins so the lowest rotated AABB corner sits on ``plane_z``."""
+    device = positions.device
+    mins = torch.tensor(aabb_min, device=device, dtype=positions.dtype)
+    maxs = torch.tensor(aabb_max, device=device, dtype=positions.dtype)
+    xs = torch.stack((mins[0], maxs[0]))
+    ys = torch.stack((mins[1], maxs[1]))
+    zs = torch.stack((mins[2], maxs[2]))
+    gx, gy, gz = torch.meshgrid(xs, ys, zs, indexing="ij")
+    corners = torch.stack((gx, gy, gz), dim=-1).reshape(8, 3)
+
+    n = positions.shape[0]
+    quat = orientations.unsqueeze(1).expand(n, 8, 4).reshape(n * 8, 4)
+    vecs = corners.unsqueeze(0).expand(n, 8, 3).reshape(n * 8, 3)
+    rotated = math_utils.quat_apply(quat, vecs).reshape(n, 8, 3)
+    min_z = rotated[..., 2].min(dim=1).values
+    lifted = positions.clone()
+    lifted[:, 2] = plane_z - min_z
+    return lifted
+
+
+def reset_bottle_tray(
+        env,
+        env_ids: torch.Tensor,
+        bottles: list[str],
+        tray: str,
+        tray_pose_range: dict[str, tuple[float, float]],
+        pose_range: dict[str, tuple[float, float]],
+        fixed_bottle_z: float,
+        table_z: float | None = None,
+        bottle_aabb_min: tuple[float, float, float] | None = None,
+        bottle_aabb_max: tuple[float, float, float] | None = None,
+):
+    """Reset bottles on the table (optional roll/pitch) and randomize the tray pose."""
+    tray_obj: RigidObject | Articulation = env.scene[tray]
+    _, _ = random_asset_pose(env, env_ids, tray_obj, tray_pose_range, {})
+    zero_velocity = torch.zeros((len(env_ids), 6), device=tray_obj.device)
+    tray_obj.write_root_velocity_to_sim(zero_velocity, env_ids=env_ids)
+
+    pose_range_z_fixed = {**pose_range, "z": (0.0, 0.0)}
+    lift_onto_table = (
+        table_z is not None
+        and bottle_aabb_min is not None
+        and bottle_aabb_max is not None
+    )
+    for name in bottles:
+        bottle: RigidObject | Articulation = env.scene[name]
+        default_z = bottle.data.default_root_state[env_ids[0], 2].item()
+        pos_offset = {"z": fixed_bottle_z - default_z}
+        positions, orientations = random_asset_pose(
+            env, env_ids, bottle, pose_range_z_fixed, pos_offset
+        )
+        if lift_onto_table:
+            positions = _lift_oriented_aabb_onto_plane(
+                positions,
+                orientations,
+                bottle_aabb_min,
+                bottle_aabb_max,
+                table_z,
+            )
+            bottle.write_root_pose_to_sim(
+                torch.cat([positions, orientations], dim=-1), env_ids=env_ids
+            )
+        bottle.write_root_velocity_to_sim(
+            torch.zeros((len(env_ids), 6), device=bottle.device), env_ids=env_ids
+        )
