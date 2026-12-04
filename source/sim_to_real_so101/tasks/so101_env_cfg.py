@@ -170,5 +170,5 @@ class SO101TeleopEnvCfg(ManagerBasedRLEnvCfg):
         self.sim.dt = 1 / 120
         self.sim.render_interval = self.decimation
 
-        self.sim.render.rendering_mode = "quality"
-        self.sim.render.enable_translucency = False
+        # Isaac Lab 3.x: SimulationCfg.render was removed. There is no "quality" rendering_mode preset;
+        # RTX settings now live on each camera's renderer_cfg (see task_env_cfg.py). Translucency is off by default.

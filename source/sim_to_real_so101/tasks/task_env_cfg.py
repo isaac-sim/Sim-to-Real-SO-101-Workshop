@@ -22,7 +22,9 @@ from isaaclab.utils import configclass
 from isaaclab.assets import AssetBaseCfg
 from isaaclab.utils import configclass
 from isaaclab.sensors import TiledCameraCfg
-from isaacsim.core.utils.rotations import euler_angles_to_quat
+from isaaclab_tasks.utils.presets import set_isaac_rtx_global_settings
+from scipy.spatial.transform import Rotation as _R
+euler_angles_to_quat = lambda a, degrees=True: tuple(_R.from_euler("xyz", a, degrees=degrees).as_quat().tolist())  # Isaac Lab 3.x: xyzw
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 
@@ -33,9 +35,10 @@ from sim_to_real_so101.mdp import (
     randomize_mat_rotation,
     randomize_camera_focal_length,
     randomize_camera_pose,
-    image,
     image_raw,
 )
+# Isaac Lab 3.x: mdp.image was split into class-based image_rgb / image_depth terms.
+from isaaclab.envs.mdp import image_depth, image_rgb
 
 from .so101_env_cfg import (
     SO101TeleopEnvCfg,
@@ -170,7 +173,7 @@ class TaskObservationsCfg(ObservationsCfg):
     class VisualCfg(ObsGroup):
 
         rgb_ego = ObsTerm(
-            func=image,
+            func=image_rgb,
             params={
                 "sensor_cfg": SceneEntityCfg("camera_ego"),
                 "data_type": "rgb",
@@ -179,7 +182,7 @@ class TaskObservationsCfg(ObservationsCfg):
         )
 
         depth_ego = ObsTerm(
-            func=image,
+            func=image_depth,
             params={
                 "sensor_cfg": SceneEntityCfg("camera_ego"),
                 "data_type": "depth",
@@ -196,7 +199,7 @@ class TaskObservationsCfg(ObservationsCfg):
         )
 
         rgb_external_D455 = ObsTerm(
-            func=image,
+            func=image_rgb,
             params={
                 "sensor_cfg": SceneEntityCfg("camera_external_D455"),
                 "data_type": "rgb",
@@ -205,7 +208,7 @@ class TaskObservationsCfg(ObservationsCfg):
         )
 
         depth_external_D455 = ObsTerm(
-            func=image,
+            func=image_depth,
             params={
                 "sensor_cfg": SceneEntityCfg("camera_external_D455"),
                 "data_type": "depth",
@@ -240,7 +243,6 @@ class SO101TaskEnvCfg(SO101TeleopEnvCfg):
         """Post initialization."""
         super().__post_init__()
 
-        self.sim.render.enable_translucency = True
         carb_settings = {
             "rtx.reflections.enabled": True,
             "rtx.translucency.reflectAtAllBounce": True,
@@ -249,4 +251,11 @@ class SO101TaskEnvCfg(SO101TeleopEnvCfg):
             "rtx.translucency.maxRefractionBounces": 5,
             "rtx.raytracing.fractionalCutoutOpacity": True,
         }
-        self.sim.render.carb_settings = carb_settings
+        # Isaac Lab 3.x: render settings moved from SimulationCfg.render to the camera renderer_cfg.
+        # They are process-global RTX settings, so setting them on every camera is equivalent.
+        for name in ("camera_ego", "camera_external_D455"):
+            set_isaac_rtx_global_settings(
+                getattr(self.scene, name).renderer_cfg,
+                enable_translucency=True,
+                carb_settings=carb_settings,
+            )

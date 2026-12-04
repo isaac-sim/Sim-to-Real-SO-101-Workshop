@@ -16,6 +16,7 @@ import torch
 
 
 import isaaclab.utils.math as math_utils
+from ._compat import _t
 from isaaclab.assets import Articulation
 from isaaclab.envs import ManagerBasedEnv, ManagerBasedRLEnv
 from isaaclab.managers import SceneEntityCfg
@@ -31,9 +32,9 @@ def ee_frame_state(
     Return the state of the end effector frame in the robot coordinate system.
     """
     robot = env.scene[robot_cfg.name]
-    robot_root_pos, robot_root_quat = robot.data.root_pos_w, robot.data.root_quat_w
+    robot_root_pos, robot_root_quat = _t(robot.data.root_pos_w), _t(robot.data.root_quat_w)
     ee_frame: FrameTransformer = env.scene[ee_frame_cfg.name]
-    ee_frame_pos, ee_frame_quat = ee_frame.data.target_pos_w[:, 0, :], ee_frame.data.target_quat_w[:, 0, :]
+    ee_frame_pos, ee_frame_quat = _t(ee_frame.data.target_pos_w)[:, 0, :], _t(ee_frame.data.target_quat_w)[:, 0, :]
     ee_frame_pos_robot, ee_frame_quat_robot = math_utils.subtract_frame_transforms(
         robot_root_pos, robot_root_quat, ee_frame_pos, ee_frame_quat
     )
@@ -51,4 +52,4 @@ def image_raw(
     sensor = env.scene[sensor_cfg.name]
     images = sensor.data.output[data_type]
 
-    return images.clone()
+    return _t(images).clone()

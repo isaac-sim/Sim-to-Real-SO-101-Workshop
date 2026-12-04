@@ -19,7 +19,8 @@ import numpy as np
 import isaaclab.sim as sim_utils
 from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.assets.articulation import ArticulationCfg
-from isaacsim.core.utils.rotations import euler_angles_to_quat
+from scipy.spatial.transform import Rotation as _R
+euler_angles_to_quat = lambda a, degrees=True: tuple(_R.from_euler("xyz", a, degrees=degrees).as_quat().tolist())  # Isaac Lab 3.x: xyzw
 
 here = os.path.dirname(os.path.abspath(__file__))
 

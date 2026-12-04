@@ -25,7 +25,27 @@ import isaaclab.utils.math as math_utils
 from isaaclab.sim import get_current_stage
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.assets import Articulation, RigidObject
-from isaacsim.core.prims import XFormPrim
+# Isaac Lab 3.x: isaacsim.core.prims.XFormPrim was removed; UsdFrameView is the USD-backed replacement.
+# Quaternions are xyzw throughout Isaac Lab 3.x.
+from isaaclab.sim.views import UsdFrameView
+
+from ._compat import _t
+
+
+def XFormPrim(prim_paths_expr: str) -> UsdFrameView:
+    return UsdFrameView(prim_paths_expr)
+
+
+def _first_prim_path(asset) -> str:
+    """Isaac Lab 3.x: non-physics assets no longer expose prim_paths; resolve the first match of cfg.prim_path."""
+    return sim_utils.find_matching_prims(asset.cfg.prim_path)[0].GetPath().pathString
+
+
+def _resolve_env_ids(env, env_ids) -> torch.Tensor:
+    """Isaac Lab 3.x passes slice(None) (or None) for "all envs"; turn it into an index tensor."""
+    if env_ids is None or isinstance(env_ids, slice):
+        return torch.arange(env.num_envs, device=env.unwrapped.device)[env_ids if isinstance(env_ids, slice) else slice(None)]
+    return env_ids
 
 
 
@@ -65,8 +85,9 @@ def randomize_mat_rotation(
     Args:
         yaw_range: Range of yaw rotation in radians (default ±0.3 rad ≈ ±17°).
     """
+    env_ids = _resolve_env_ids(env, env_ids)
     asset = env.scene[asset_cfg.name]
-    asset_prim_path = asset.prim_paths[0]
+    asset_prim_path = _first_prim_path(asset)
     
     # Sample random yaw for each environment
     yaw = math_utils.sample_uniform(
@@ -152,7 +173,7 @@ def randomize_camera_pose(
         orient_attr = prim.GetAttribute("xformOp:orient")
         
         default_pos = (0.0, 0.0, 0.0)
-        default_quat = (1.0, 0.0, 0.0, 0.0)  # wxyz identity
+        default_quat = (0.0, 0.0, 0.0, 1.0)  # xyzw identity
         
         if translate_attr.IsValid():
             val = translate_attr.Get()
@@ -162,7 +183,7 @@ def randomize_camera_pose(
         if orient_attr.IsValid():
             val = orient_attr.Get()
             if val is not None:
-                default_quat = (val.GetReal(), val.GetImaginary()[0], val.GetImaginary()[1], val.GetImaginary()[2])
+                default_quat = (val.GetImaginary()[0], val.GetImaginary()[1], val.GetImaginary()[2], val.GetReal())
         
         _default_poses_cache[prim_path_pattern] = {"pos": default_pos, "quat": default_quat}
     
@@ -197,7 +218,8 @@ def randomize_camera_pose(
                 # Set orientation
                 orient_attr = prim.GetAttribute("xformOp:orient")
                 if orient_attr.IsValid():
-                    orient_attr.Set(Gf.Quatd(final_quat[0].item(), final_quat[1].item(), final_quat[2].item(), final_quat[3].item()))
+                    # Gf.Quatd takes (real, i, j, k); final_quat is xyzw
+                    orient_attr.Set(Gf.Quatd(final_quat[3].item(), final_quat[0].item(), final_quat[1].item(), final_quat[2].item()))
 
 
 def randomize_light_exposure(
@@ -209,7 +231,7 @@ def randomize_light_exposure(
 
     stage = get_current_stage()
     asset = env.scene[asset_cfg.name]
-    asset_prim_path = asset.prim_paths[0]
+    asset_prim_path = _first_prim_path(asset)
 
     exposure = math_utils.sample_uniform(*exposure_range, (1,), device="cpu").item()
 
@@ -228,9 +250,10 @@ def randomize_sky_light(
     asset_cfg: SceneEntityCfg = None,
 ):
 
+    env_ids = _resolve_env_ids(env, env_ids)
     stage = get_current_stage()
     asset = env.scene[asset_cfg.name]
-    asset_prim_path = asset.prim_paths[0]
+    asset_prim_path = _first_prim_path(asset)
 
     exposure = math_utils.sample_uniform(*exposure_range, (1,), device="cpu").item()
     temperature = math_utils.sample_uniform(*temperature_range, (1,), device="cpu").item()
@@ -288,7 +311,8 @@ def random_asset_pose(
         pos_offset
 ):
 
-    root_states = asset.data.default_root_state[env_ids].clone()
+    env_ids = _resolve_env_ids(env, env_ids)
+    root_states = _t(asset.data.default_root_pose)[env_ids].clone()
     pos_offset_list = [pos_offset.get(key, 0.0) for key in ["x", "y", "z"]]
     pos_offset = torch.tensor(pos_offset_list, device=asset.device)
     range_list = [
@@ -301,7 +325,7 @@ def random_asset_pose(
     )
     positions = (
         root_states[:, 0:3]
-        + env.scene.env_origins[env_ids]
+        + _t(env.scene.env_origins)[env_ids]
         + rand_samples[:, 0:3]
         + pos_offset
     )
@@ -309,8 +333,8 @@ def random_asset_pose(
         rand_samples[:, 3], rand_samples[:, 4], rand_samples[:, 5]
     )
     orientations = math_utils.quat_mul(root_states[:, 3:7], orientations_delta)
-    asset.write_root_pose_to_sim(
-        torch.cat([positions, orientations], dim=-1), env_ids=env_ids
+    asset.write_root_pose_to_sim_index(
+        root_pose=torch.cat([positions, orientations], dim=-1), env_ids=env_ids
     )
     return positions, orientations
 
@@ -326,19 +350,20 @@ def reset_vials_rack(
         rack_placement_prob: float = 0.33,
 ):
 
+    env_ids = _resolve_env_ids(env, env_ids)
     vial_objects: list[RigidObject | Articulation] = [
         env.scene[asset_name] for asset_name in vials
     ]
 
     rack = env.scene[rack]
-    slots_xform_view = XFormPrim(prim_paths_expr=f"{rack.cfg.prim_path}/Body1/Mesh/top_*")
+    slots_xform_view = XFormPrim(prim_paths_expr=f"{rack.cfg.prim_path}/Body1/Mesh/top_[^/]*")  # Isaac Lab 3.x: full-path Python regex
     total_slots = len(slots_xform_view.prims)
 
     # randomize rack pose
     new_rack_positions, new_rack_orientations = random_asset_pose(env, env_ids, rack, rack_pose_range, {})
     # Clear velocities immediately after positioning
     zero_velocity = torch.zeros((len(env_ids), 6), device=rack.device)
-    rack.write_root_velocity_to_sim(zero_velocity, env_ids=env_ids)
+    rack.write_root_velocity_to_sim_index(root_velocity=zero_velocity, env_ids=env_ids)
 
     placed_on_rack_indices = []
     if torch.rand(1, device=env.unwrapped.device).item() < rack_placement_prob:
@@ -346,7 +371,7 @@ def reset_vials_rack(
         vial_idx = torch.randint(0, len(vial_objects), (1,), device=env.unwrapped.device).item()
         placed_on_rack_indices.append(vial_idx)
     
-    slot_positions_local, slot_orientations_local = slots_xform_view.get_local_poses()
+    slot_positions_local, slot_orientations_local = (_t(a).to(env.unwrapped.device) for a in slots_xform_view.get_local_poses())
     # Place selected vials on rack
     for vial_idx in placed_on_rack_indices:
         vial = vial_objects[vial_idx]
@@ -368,16 +393,16 @@ def reset_vials_rack(
         )
         # slot_position and slot_orientation are already per-env tensors (shape: len(env_ids), 3/4)
         slot_pose = torch.cat([slot_position, slot_orientation], dim=-1)
-        vial.write_root_pose_to_sim(slot_pose, env_ids=env_ids)
+        vial.write_root_pose_to_sim_index(root_pose=slot_pose, env_ids=env_ids)
 
         zero_velocity = torch.zeros((len(env_ids), 6), device=vial.device)
-        vial.write_root_velocity_to_sim(zero_velocity, env_ids=env_ids)
+        vial.write_root_velocity_to_sim_index(root_velocity=zero_velocity, env_ids=env_ids)
 
     pose_range_z_fixed = {**pose_range, "z": (0.0, 0.0)}
     for i, v in enumerate(vial_objects):
         if i not in placed_on_rack_indices:
-            default_z = v.data.default_root_state[env_ids[0], 2].item()
+            default_z = _t(v.data.default_root_pose)[env_ids[0], 2].item()
             pos_offset = {"z": fixed_vial_z - default_z}
             _, _ = random_asset_pose(env, env_ids, v, pose_range_z_fixed, pos_offset)
             zero_velocity = torch.zeros((len(env_ids), 6), device=v.device)
-            v.write_root_velocity_to_sim(zero_velocity, env_ids=env_ids)
+            v.write_root_velocity_to_sim_index(root_velocity=zero_velocity, env_ids=env_ids)
