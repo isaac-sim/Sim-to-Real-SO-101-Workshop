@@ -7,6 +7,7 @@ Each page covers one area: what broke, why, and what fixed it.
 |---|---|
 | [isaac-lab-3-port.md](isaac-lab-3-port.md) | Code changes needed to run the workshop on Isaac Lab 3.0 (Isaac Sim 6.x) |
 | [docker-and-environment.md](docker-and-environment.md) | Driver/Isaac Sim compatibility, the container's Python environment, dependency pins, and run flags |
+| [recording-and-upload.md](recording-and-upload.md) | Recording LeRobot datasets in sim (keys, empty-dataset traps) and uploading them to the Hugging Face Hub |
 
 ## Quick check after any change
 

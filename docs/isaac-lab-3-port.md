@@ -63,5 +63,6 @@ point of access: `_t(rack.data.root_quat_w)`.
 ## Still unverified on 3.0
 
 Teleop with the leader arm (`lerobot_agent.py`), keyboard controls (`utils/keyboard.py` uses `omni.appwindow`,
-so it needs `--viz kit`), dataset recording, and GR00T eval (`lerobot_eval.py`). They only consume the
-observation dicts the smoke test already checks, but they haven't been run end to end.
+so it needs `--viz kit`), and GR00T eval (`lerobot_eval.py`). They only consume the observation dicts the smoke
+test already checks, but they haven't been run end to end. The dataset recorder itself *is* verified headless;
+see [recording-and-upload.md](recording-and-upload.md).
