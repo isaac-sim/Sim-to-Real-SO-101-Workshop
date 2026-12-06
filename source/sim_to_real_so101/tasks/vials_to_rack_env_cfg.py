@@ -33,6 +33,7 @@ from sim_to_real_so101 import assets
 from sim_to_real_so101.assets.so101 import S0101_CONTACT_GRASP_CFG
 from sim_to_real_so101.mdp import (
     reset_vials_rack,
+    reset_vials_rack_random_layout,
     randomize_sky_light,
     ROBOT_COLORS,
     randomize_mat_rotation,
@@ -166,6 +167,24 @@ class VialsToRackEventCfg(TaskEventCfg):
 
 @configclass
 class VialsToRackEventDRCfg(VialsToRackEventCfg):
+
+    # Random layout: the rack and the vials go anywhere in the arm's workspace with random yaw,
+    # without overlapping (replaces the fixed layout with small offsets of the non-DR tasks).
+    reset_vials_setup = EventTerm(
+        func=reset_vials_rack_random_layout,
+        mode="reset",
+        params={
+            "vials": ["vial_1", "vial_2", "vial_3"],
+            "rack": "rack_left",
+            "vial_radius_range": (0.17, 0.30),  # vial centre distance from the base's yaw axis (m)
+            "rack_radius_range": (0.22, 0.29),  # rack centre distance from the base's yaw axis (m)
+            "bearing_range": (-1.3, 1.3),  # rad from +x, ~±75 deg in front of the robot
+            "table_x_range": (0.06, 0.34),  # far edge kept inside the external camera view
+            "table_y_range": (-0.22, 0.22),
+            "gap": 0.035,  # free table between a vial and the rack / other vials
+            "fixed_vial_z": 0.05,
+        },
+    )
 
     reset_set_robot_visual_material = EventTerm(
         func=randomize_robot_color,

@@ -431,3 +431,184 @@ def reset_vials_rack(
             _, _ = random_asset_pose(env, env_ids, v, pose_range_z_fixed, pos_offset)
             zero_velocity = torch.zeros((len(env_ids), 6), device=v.device)
             v.write_root_velocity_to_sim_index(root_velocity=zero_velocity, env_ids=env_ids)
+
+
+# --------------------------------------------------------------------------------------------------
+# Random layout: rack and vials anywhere in the arm's workspace, no overlaps
+# --------------------------------------------------------------------------------------------------
+
+# Vial_opaque.usda, vial root frame (+z towards the cap): body from z = -0.017 to 0.0995, radius 0.017.
+_VIAL_BOTTOM_Z, _VIAL_TOP_Z, _VIAL_RADIUS = -0.017, 0.0995, 0.017
+_VIAL_CENTRE_Z = 0.5 * (_VIAL_BOTTOM_Z + _VIAL_TOP_Z)
+# Vial_rack_simple.usda: square footprint [0, 0.12] x [0, 0.12] in the rack root frame.
+_RACK_SIZE = 0.12
+
+
+def _vial_footprint(centre_xy: torch.Tensor, yaw: float, n: int = 11) -> torch.Tensor:
+    """Points along a lying vial's axis (its footprint is these points inflated by the radius)."""
+    half = 0.5 * (_VIAL_TOP_Z - _VIAL_BOTTOM_Z)
+    d = torch.tensor([math.cos(yaw), math.sin(yaw)], device=centre_xy.device)
+    t = torch.linspace(-half, half, n, device=centre_xy.device)
+    return centre_xy[None] + t[:, None] * d[None]
+
+
+def _dist_to_rack(points_xy: torch.Tensor, rack_centre: torch.Tensor, rack_yaw: float) -> torch.Tensor:
+    """Distance from points to the rack's square footprint (0 inside)."""
+    c, s = math.cos(rack_yaw), math.sin(rack_yaw)
+    rel = points_xy - rack_centre[None]
+    local = torch.stack([c * rel[:, 0] + s * rel[:, 1], -s * rel[:, 0] + c * rel[:, 1]], dim=-1)
+    q = (local.abs() - _RACK_SIZE / 2).clamp_min(0)
+    return q.norm(dim=-1)
+
+
+def _sample_layout(n_vials, device, robot_xy, vial_radius, rack_radius, bearing, table_x, table_y,
+                   vial_yaw_range, rack_yaw_range, gap, candidates=512, restarts=60):
+    """Sample a rack (centre, yaw) and n_vials lying vials (centre, yaw) without overlaps.
+
+    Each object is drawn from ``candidates`` vectorized proposals and the layout restarts if one
+    doesn't fit. Returns None if no layout was found."""
+    half = 0.5 * (_VIAL_TOP_Z - _VIAL_BOTTOM_Z)
+    t = torch.linspace(-half, half, 11)
+    hr = _RACK_SIZE / 2
+    rack_local = torch.tensor([[-hr, -hr], [hr, -hr], [hr, hr], [-hr, hr]])
+    robot_xy = robot_xy.cpu()
+
+    def polar(rng, n):
+        r = rng[0] + (rng[1] - rng[0]) * torch.rand(n)
+        b = bearing[0] + (bearing[1] - bearing[0]) * torch.rand(n)
+        return robot_xy + torch.stack([r * torch.cos(b), r * torch.sin(b)], -1)
+
+    def uniform(rng, n):
+        return rng[0] + (rng[1] - rng[0]) * torch.rand(n)
+
+    def on_table(pts, margin):  # pts (K, M, 2) -> (K,)
+        return ((pts[..., 0] >= table_x[0] + margin) & (pts[..., 0] <= table_x[1] - margin)
+                & (pts[..., 1] >= table_y[0] + margin) & (pts[..., 1] <= table_y[1] - margin)).all(-1)
+
+    for _ in range(restarts):
+        # rack: every corner on the table
+        rc, ry = polar(rack_radius, candidates), uniform(rack_yaw_range, candidates)
+        R = torch.stack([torch.stack([ry.cos(), -ry.sin()], -1), torch.stack([ry.sin(), ry.cos()], -1)], -2)
+        corners = rc[:, None] + rack_local[None] @ R.transpose(1, 2)
+        ok = on_table(corners, 0.0).nonzero()[:, 0]
+        if len(ok) == 0:
+            continue
+        i = ok[torch.randint(len(ok), (1,))].item()
+        rack_c, rack_yaw = rc[i], float(ry[i])
+        placed, placed_pts = [], []
+        for _ in range(n_vials):
+            vc, vy = polar(vial_radius, candidates), uniform(vial_yaw_range, candidates)
+            d = torch.stack([vy.cos(), vy.sin()], -1)
+            pts = vc[:, None] + t[None, :, None] * d[:, None]  # (K, 11, 2) points along each vial
+            rel = pts - robot_xy
+            r, b = rel.norm(dim=-1), torch.atan2(rel[..., 1], rel[..., 0])
+            ok = ((r >= vial_radius[0]) & (r <= vial_radius[1] + half) & (b >= bearing[0]) & (b <= bearing[1])).all(-1)
+            ok &= on_table(pts, _VIAL_RADIUS)
+            c, s_ = math.cos(rack_yaw), math.sin(rack_yaw)
+            rr = pts - rack_c
+            loc = torch.stack([c * rr[..., 0] + s_ * rr[..., 1], -s_ * rr[..., 0] + c * rr[..., 1]], -1)
+            ok &= (loc.abs() - hr).clamp_min(0).norm(dim=-1).min(-1).values >= _VIAL_RADIUS + gap
+            for op in placed_pts:
+                ok &= torch.cdist(pts, op[None].expand(len(pts), -1, -1)).flatten(1).min(-1).values >= 2 * _VIAL_RADIUS + gap
+            idx = ok.nonzero()[:, 0]
+            if len(idx) == 0:
+                break
+            j = idx[torch.randint(len(idx), (1,))].item()
+            placed.append((vc[j].to(device), float(vy[j])))
+            placed_pts.append(pts[j])
+        if len(placed) == n_vials:
+            return (rack_c.to(device), rack_yaw), placed
+    return None
+
+
+def reset_vials_rack_random_layout(
+        env,
+        env_ids: torch.Tensor,
+        vials: list[str],
+        rack: str,
+        robot: str = "robot",
+        vial_radius_range: tuple[float, float] = (0.17, 0.30),
+        rack_radius_range: tuple[float, float] = (0.22, 0.29),
+        bearing_range: tuple[float, float] = (-1.3, 1.3),
+        table_x_range: tuple[float, float] = (0.06, 0.34),
+        table_y_range: tuple[float, float] = (-0.22, 0.22),
+        vial_yaw_range: tuple[float, float] = (-math.pi, math.pi),
+        rack_yaw_range: tuple[float, float] = (-math.pi, math.pi),
+        gap: float = 0.035,
+        fixed_vial_z: float = 0.05,
+        rack_placement_prob: float = 0.33,
+):
+    """Place the rack and the vials anywhere in the arm's workspace with random yaw, without overlaps.
+
+    Positions are sampled in polar coordinates around the robot's base yaw axis (``*_radius_range``
+    in metres, ``bearing_range`` in radians from +x) and must also stay on the table
+    (``table_*_range``, env frame). Vials lie on their side at ``fixed_vial_z``; every vial keeps
+    ``gap`` of free table to the rack and to the other vials (room for the open jaw). With
+    probability ``rack_placement_prob`` one random vial starts standing in a random rack slot.
+    Falls back to :func:`reset_vials_rack`'s fixed layout if no layout is found.
+    """
+    env_ids = _resolve_env_ids(env, env_ids)
+    device = env.unwrapped.device
+    vial_objects = [env.scene[n] for n in vials]
+    rack_obj = env.scene[rack]
+    robot_obj = env.scene[robot]
+    origins = _t(env.scene.env_origins)
+    slots_view = XFormPrim(prim_paths_expr=f"{rack_obj.cfg.prim_path}/Body1/Mesh/top_[^/]*")
+    slot_pos_local, slot_rot_local = (_t(a).to(device) for a in slots_view.get_local_poses())
+    n_slots = len(slots_view.prims)
+    zero_vel = torch.zeros((1, 6), device=device)
+
+    for env_id in env_ids.tolist():
+        ids = torch.tensor([env_id], device=device)
+        origin = origins[env_id]
+        # the base's yaw axis sits ~2.3 cm in front of the robot root (SO-101 USD)
+        root = _t(robot_obj.data.root_pos_w)[env_id] - origin
+        robot_xy = root[:2] + torch.tensor([0.023, 0.021], device=device)
+
+        placed_idx = -1
+        if torch.rand(1).item() < rack_placement_prob:
+            placed_idx = int(torch.randint(0, len(vial_objects), (1,)).item())
+        lying = [i for i in range(len(vial_objects)) if i != placed_idx]
+
+        layout = _sample_layout(len(lying), device, robot_xy, vial_radius_range, rack_radius_range,
+                                bearing_range, table_x_range, table_y_range, vial_yaw_range, rack_yaw_range, gap)
+        if layout is None:
+            print("[WARNING] random layout: no collision-free layout found, using the fixed layout")
+            reset_vials_rack(env, ids, vials, rack,
+                             rack_pose_range={"x": (-0.04, 0.04), "y": (-0.01, 0.01), "yaw": (-0.5, 0.5)},
+                             pose_range={"x": (-0.04, 0.04), "y": (-0.01, 0.01), "roll": (-0.3, 0.3), "yaw": (0.0, 0.0)},
+                             fixed_vial_z=fixed_vial_z, rack_placement_prob=rack_placement_prob)
+            continue
+        (rack_c, rack_yaw), vial_poses = layout
+
+        # rack: its root is the footprint's corner, rotate the centre offset into place
+        q_rack_yaw = math_utils.quat_from_euler_xyz(torch.zeros(1, device=device), torch.zeros(1, device=device),
+                                                    torch.tensor([rack_yaw], device=device))
+        rack_default = _t(rack_obj.data.default_root_pose)[env_id]
+        rack_quat = math_utils.quat_mul(q_rack_yaw, rack_default[3:7][None])
+        c, s = math.cos(rack_yaw), math.sin(rack_yaw)
+        corner_offset = torch.tensor([c * _RACK_SIZE / 2 - s * _RACK_SIZE / 2, s * _RACK_SIZE / 2 + c * _RACK_SIZE / 2], device=device)
+        rack_pos = torch.cat([rack_c - corner_offset, rack_default[2:3]])[None] + origin[None]
+        rack_obj.write_root_pose_to_sim_index(root_pose=torch.cat([rack_pos, rack_quat], -1), env_ids=ids)
+        rack_obj.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
+
+        # lying vials: default orientation lays the vial along +x; yaw it about the world z axis
+        for i, (vc, vyaw) in zip(lying, vial_poses):
+            v = vial_objects[i]
+            q_yaw = math_utils.quat_from_euler_xyz(torch.zeros(1, device=device), torch.zeros(1, device=device),
+                                                   torch.tensor([vyaw], device=device))
+            quat = math_utils.quat_mul(q_yaw, _t(v.data.default_root_pose)[env_id, 3:7][None])
+            axis = torch.tensor([math.cos(vyaw), math.sin(vyaw)], device=device)
+            root_xy = vc - axis * _VIAL_CENTRE_Z
+            pos = torch.tensor([root_xy[0], root_xy[1], fixed_vial_z], device=device)[None] + origin[None]
+            v.write_root_pose_to_sim_index(root_pose=torch.cat([pos, quat], -1), env_ids=ids)
+            v.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
+
+        # optional vial standing in a random slot (slot local pose composed with the new rack pose)
+        if placed_idx >= 0:
+            k = int(torch.randint(0, n_slots, (1,)).item())
+            slot_pos, slot_quat = math_utils.combine_frame_transforms(
+                rack_pos, rack_quat, slot_pos_local[k][None], slot_rot_local[k][None])
+            v = vial_objects[placed_idx]
+            v.write_root_pose_to_sim_index(root_pose=torch.cat([slot_pos, slot_quat], -1), env_ids=ids)
+            v.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
