@@ -2,7 +2,7 @@
 
 Runs on the Vials-To-Rack tasks with privileged sim state (no leader arm needed):
 
-    python -m sim_to_real_so101.scripts.ik_pick_place_agent --task Lerobot-So101-Teleop-Vials-To-Rack --viz kit
+    python -m sim_to_real_so101.scripts.ik_pick_place_agent --viz kit            # NoWalls-DR task
     python -m sim_to_real_so101.scripts.ik_pick_place_agent --task Lerobot-So101-Teleop-Vials-To-Rack --episodes 5
 
 Look for "[PICKPLACE]" (controller) and "[RACK]" (the task's own success check) in the log.
@@ -14,7 +14,7 @@ import argparse
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description="Scripted IK pick-and-place agent for the vials-to-rack tasks.")
-parser.add_argument("--task", type=str, default="Lerobot-So101-Teleop-Vials-To-Rack", help="Name of the task.")
+parser.add_argument("--task", type=str, default="Lerobot-So101-Teleop-Vials-To-Rack-NoWalls-DR", help="Name of the task.")
 parser.add_argument("--episodes", type=int, default=1, help="Number of episodes to run.")
 parser.add_argument("--max_vials", type=int, default=None, help="Stop after placing this many vials (default: all).")
 parser.add_argument("--max_steps", type=int, default=6000, help="Step budget per episode.")
