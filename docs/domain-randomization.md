@@ -8,8 +8,8 @@ so you know what a recorded or evaluated episode can vary in. Values are taken f
 
 | Event | What changes | Range |
 |---|---|---|
-| `reset_vials_setup` | Rack pose | x ±4 cm, y ±1 cm, yaw ±0.5 rad (±29°) |
-| | Vial poses (lying on their side at z = 0.05 m) | x ±4 cm, y ±1 cm, roll ±0.3 rad |
+| `reset_vials_setup` (non-DR tasks: fixed layout) | Rack pose | x ±4 cm, y ±1 cm, yaw ±0.5 rad (±29°) |
+| | Vial poses (lying on their side at z = 0.05 m, each in its own lane) | x ±4 cm, y ±1 cm, roll ±0.3 rad |
 | | One vial starts in a random rack slot | with probability 0.33 |
 | `reset_lightbox_light_exposure` | Lightbox RectLight exposure | −3 to +1 EV |
 | `reset_camera_ego_fov` | Wrist camera focal length | 12–15 mm (no-walls/hex-nut camera: 21.92 mm ±10%) |
@@ -25,8 +25,39 @@ so you know what a recorded or evaluated episode can vary in. Values are taken f
 | `reset_vial_cap_color` | Each vial's cap color, chosen independently (`VIAL_CAP_COLORS`) | blue, pink |
 | `reset_sky_light` | HDRI dome light: texture (random `.exr` from `assets/hdri`), exposure, color temperature, yaw (per-texture range from `yaw_mapping.yaml`) | exposure −4 to +3 EV, 2500–9500 K |
 | `reset_mat_rotation` | Mat yaw (not in no-walls) | ±0.3 rad (±17°) |
+| `reset_vials_setup` (random layout, replaces the fixed one) | Rack centre, measured from the base's yaw axis | 22–29 cm out, bearing ±1.3 rad (±75°) from +x, any yaw, all corners on the table |
+| | Vials, lying on their side at z = 0.05 m | centre 17–30 cm out, bearing ±75°, any yaw (cap in any direction) |
+| | Clearance | ≥ 35 mm of free table between each vial and the rack and between vials (room for the open jaw) |
+| | Table area | x 0.06–0.34 m, y ±0.22 m (far edge kept inside the external camera view) |
+| | One vial starts in a random rack slot | with probability 0.33 |
 
-The `-Eval` task uses the non-DR events (orange robot, blue caps, no sky light). `-DR-Eval` uses the DR events.
+The `-Eval` task uses the non-DR events (orange robot, blue caps, no sky light, fixed layout). `-DR-Eval` uses
+the DR events.
+
+## Random layout
+
+`reset_vials_rack_random_layout` in `mdp/resets.py` rejection-samples the rack first, then each lying vial:
+
+- **Proposals.** Each object draws 512 proposals at once, uniform in its radius and bearing range plus yaw.
+- **Checks.** Each proposal is tested vectorized against the table bounds, the rack's square footprint and the
+  vials already placed. A vial's footprint is 11 points along its axis, inflated by its 17 mm radius.
+- **Restarts.** If nothing fits, the layout restarts (up to 60 times). If that still fails, the reset falls back
+  to the fixed layout, so an episode never starts with the previous episode's poses.
+
+Verified on 2026-12-06:
+- **Sampler:** 500 layouts with 3 lying vials, 0 failures, about 23 ms per reset. The smallest gap was 35 mm.
+- **In the sim:** 28 resets of `-NoWalls-DR` gave no overlaps. Gaps after settling were ≥ 34 mm, and a vial was
+  pre-placed in a slot in 7 of 28.
+- **Solvability:** the IK agent ([ik-pick-place.md](ik-pick-place.md)) placed 13 of 13 vials over 5 episodes.
+
+To change it, edit the `reset_vials_setup` params in `VialsToRackEventDRCfg`:
+- **Workspace:** `vial_radius_range`, `rack_radius_range` and `bearing_range` (polar, around the base's yaw axis)
+  and `table_x_range` / `table_y_range` (env frame).
+- **Spacing:** `gap`.
+- **Yaw:** `vial_yaw_range` and `rack_yaw_range`, function arguments that default to any yaw.
+
+On `-DR` (the task with walls) the mat also rotates by up to ±17°. Near a corner of the table area, a vial can
+then lie partly off the 6 mm mat. Shrink `table_x_range` / `table_y_range` in that task if that matters.
 
 ## Vial cap colors
 
@@ -56,6 +87,9 @@ Verified on 2026-12-06: over 8 resets of `Vials-To-Rack-DR` the caps came out al
   `cfg.prim_path`.
 - **Event terms are inherited.** Put DR-only terms in `VialsToRackEventDRCfg`, and `-DR`, `-DR-Eval` and `-NoWalls-DR`
   all get them. To drop a term in a subclass, set it to `None` (as the no-walls variants do for `reset_mat_rotation`).
+- **Random layouts: one-at-a-time rejection sampling failed on about 5% of resets** (14 of 300 with three
+  vials, ~280 ms each). Placing objects one by one can box the last vial out. Drawing 512 proposals per object
+  vectorized and restarting the layout brought it to 0 of 500 at ~23 ms.
 - **Test scripts must call `env.reset()` inside `torch.inference_mode()`** if they step inside it. Otherwise
   observation terms that update buffers in place (e.g. `any_vial_grasped`) fail with
   "Inplace update to inference tensor outside InferenceMode is not allowed".
