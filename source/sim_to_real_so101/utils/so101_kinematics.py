@@ -108,6 +108,21 @@ def _box_sdf(p: torch.Tensor, center: torch.Tensor, half: torch.Tensor) -> torch
     return d.clamp_min(0).norm(dim=-1) + d.max(dim=-1).values.clamp_max(0)
 
 
+def _box_sdf_grad(p: torch.Tensor, center: torch.Tensor, half: torch.Tensor):
+    """Signed distance to an axis-aligned box and its gradient w.r.t. the point."""
+    rel = p - center
+    s = torch.where(rel >= 0, 1.0, -1.0).to(p)
+    d = rel.abs() - half
+    q = d.clamp_min(0)
+    qn = q.norm(dim=-1, keepdim=True)
+    dmax, imax = d.max(dim=-1)
+    inside = (qn[..., 0] <= 0)
+    grad_out = q / qn.clamp_min(1e-12)
+    grad_in = torch.nn.functional.one_hot(imax, 3).to(p)
+    grad = torch.where(inside[..., None], grad_in, grad_out) * s
+    return qn[..., 0] + dmax.clamp_max(0), grad
+
+
 @dataclass
 class CollisionModel:
     """Boxes for self-collision checks between the tool (gripper + camera mount) and the arm.
@@ -122,6 +137,7 @@ class CollisionModel:
 
     def __post_init__(self):
         self.tool_pts = torch.cat([_box_points(c, h) for c, h in self.tool_boxes])  # (P, 3) gripper frame
+        self.link_pts = [_box_points(c, h) for _, c, h in self.link_boxes]  # (Q, 3) per link, link frame
 
 
 @dataclass
@@ -222,34 +238,67 @@ class SO101Kinematics:
         return CollisionModel(link_boxes=links, tool_boxes=tools)
 
     # ------------------------------------------------------------------ self-collision
+    def _collision_rows(self, frames, jax, jorg, base_T, margin, jacobian=True):
+        """Penetration residuals (N, K) >= 0 and their analytic Jacobian (N, K, 5).
+
+        Tool points (gripper frame) are tested against each link box and the link's points against
+        each tool box. Only joints between a link and the gripper move one relative to the other, and
+        joint j turns everything after it about (axis jax[j], point jorg[j])."""
+        cm = self.collision
+        G = frames[:, -1]
+        RG, oG = G[:, :3, :3], G[:, :3, 3]
+        tool_w = cm.tool_pts.to(G) @ RG.transpose(1, 2) + oG[:, None]  # (N, P, 3)
+        rows, jacs = [], []
+        N = G.shape[0]
+        n_tool_rows = cm.tool_pts.shape[0]
+        tool_c = [(RG @ tc.to(G) + oG, float(th.norm())) for tc, th in cm.tool_boxes]  # bounding spheres
+        for (l, c, h), lp in zip(cm.link_boxes, cm.link_pts):
+            L = base_T if l < 0 else frames[:, l]
+            RL, oL = L[:, :3, :3], L[:, :3, 3]
+            # bounding-sphere cull: skip this link if no tool box can be within the margin for any pose
+            c_w = RL @ c.to(G) + oL
+            near = any(bool(((tc - c_w).norm(dim=-1) < tr + float(h.norm()) + margin).any()) for tc, tr in tool_c)
+            if not near:
+                k = n_tool_rows + lp.shape[0] * len(cm.tool_boxes)
+                rows.append(torch.zeros(N, k, dtype=G.dtype))
+                if jacobian:
+                    jacs.append(torch.zeros(N, k, 5, dtype=G.dtype))
+                continue
+            moving = torch.zeros(5, dtype=G.dtype)
+            moving[l + 1:] = 1.0  # joints after link l move the gripper relative to it
+            # tool points vs the link box, in the link frame
+            sd, grad = _box_sdf_grad((tool_w - oL[:, None]) @ RL, c.to(G), h.to(G))
+            r = (margin - sd).clamp_min(0)
+            rows.append(r)
+            if jacobian:
+                v = torch.cross(jax[:, None], tool_w[:, :, None] - jorg[:, None], dim=-1)  # (N, P, 5, 3) world
+                dp = v @ RL[:, None]  # into the link frame
+                jacs.append(-(dp * grad[:, :, None]).sum(-1) * (r > 0)[..., None] * moving)
+            # link points vs each tool box, in the gripper frame
+            lp_w = lp.to(G) @ RL.transpose(1, 2) + oL[:, None]  # (N, Q, 3)
+            lp_g = (lp_w - oG[:, None]) @ RG
+            if jacobian:
+                v = -torch.cross(jax[:, None], lp_w[:, :, None] - jorg[:, None], dim=-1) @ RG[:, None]  # (N, Q, 5, 3)
+            for tc, th in cm.tool_boxes:
+                sd, grad = _box_sdf_grad(lp_g, tc.to(G), th.to(G))
+                r = (margin - sd).clamp_min(0)
+                rows.append(r)
+                if jacobian:
+                    jacs.append(-(v * grad[:, :, None]).sum(-1) * (r > 0)[..., None] * moving)
+        return torch.cat(rows, 1), (torch.cat(jacs, 1) if jacobian else None)
+
     def collision_residual(self, q: torch.Tensor, base_T: torch.Tensor, margin: float | None = None) -> torch.Tensor:
         """(N, K) penetration depths (>= 0) of tool points into link boxes and link points into tool
         boxes, inflated by ``margin``. All zero means no (modelled) self-collision."""
-        cm = self.collision
-        margin = cm.margin if margin is None else margin
-        frames, _, _ = self.forward(q, base_T)
-        G = frames[:, -1]
-        tool_w = cm.tool_pts.to(G) @ G[:, :3, :3].transpose(1, 2) + G[:, None, :3, 3]  # (N, P, 3)
-        out = []
-        for i, c, h in cm.link_boxes:
-            L = base_T.to(G) if i < 0 else frames[:, i]
-            c, h = c.to(G), h.to(G)
-            # tool points in the link frame vs the link box
-            p_l = (tool_w - L[:, None, :3, 3]) @ L[:, :3, :3]
-            out.append((margin - _box_sdf(p_l, c, h)).clamp_min(0))
-            # link points in the gripper frame vs each tool box
-            lp = _box_points(c, h)
-            lp_w = lp @ L[:, :3, :3].transpose(1, 2) + L[:, None, :3, 3]
-            lp_g = (lp_w - G[:, None, :3, 3]) @ G[:, :3, :3]
-            for tc, th in cm.tool_boxes:
-                out.append((margin - _box_sdf(lp_g, tc.to(G), th.to(G))).clamp_min(0))
-        return torch.cat(out, 1)
+        margin = self.collision.margin if margin is None else margin
+        frames, jax, jorg = self.forward(q.to(self.dtype), base_T.to(self.dtype))
+        return self._collision_rows(frames, jax, jorg, base_T.to(self.dtype), margin, jacobian=False)[0]
 
     def collision_depth(self, q: torch.Tensor, base_T: torch.Tensor) -> torch.Tensor:
         """(N,) deepest modelled self-penetration in metres (no margin)."""
         if self.collision is None:
             return torch.zeros(q.shape[0], dtype=self.dtype)
-        return self.collision_residual(q.to(self.dtype), base_T.to(self.dtype), margin=0.0).max(1).values
+        return self.collision_residual(q, base_T, margin=0.0).max(1).values
 
     # ------------------------------------------------------------------ forward kinematics
     def forward(self, q: torch.Tensor, base_T: torch.Tensor):
@@ -303,8 +352,32 @@ class SO101Kinematics:
         With a collision model, the gripper and camera mount are kept ``margin`` away from
         the base, shoulder, upper arm and forearm, and a solution only counts as converged
         if it is collision-free.
+
+        Collision handling is two-phase for speed: solve without the collision rows, then
+        re-solve (from the same seeds) only the seeds whose answer comes within the margin.
         """
-        use_col = avoid_collisions and self.collision is not None
+        kwargs = dict(point_g=point_g, target_w=target_w, axes=axes, iters=iters, damping=damping, q_rest=q_rest,
+                      rest_weight=rest_weight, pos_tol=pos_tol, axis_tol=axis_tol)
+        if not (avoid_collisions and self.collision is not None):
+            return self._solve(q_init, base_T, use_col=False, collision_weight=0.0, collision_tol=collision_tol, **kwargs)
+        res = self._solve(q_init, base_T, use_col=False, collision_weight=0.0, collision_tol=collision_tol, **kwargs)
+        near = self.collision_residual(res.q, base_T).max(1).values > 0  # within the margin
+        if near.any():
+            idx = near.nonzero()[:, 0]
+            sub = self._solve(q_init[idx], base_T.expand(q_init.shape[0], 4, 4)[idx], use_col=True,
+                              collision_weight=collision_weight, collision_tol=collision_tol,
+                              **{**kwargs, "point_g": point_g.expand(q_init.shape[0], 3)[idx] if point_g.dim() > 1 else point_g,
+                                 "target_w": target_w.expand(q_init.shape[0], 3)[idx] if target_w.dim() > 1 else target_w,
+                                 "axes": [AxisTarget(a.axis_g if a.axis_g.dim() == 1 else a.axis_g[idx],
+                                                     a.dir_w if a.dir_w.dim() == 1 else a.dir_w[idx], a.weight, a.dot) for a in axes],
+                                 "q_rest": None if q_rest is None else q_rest.expand(q_init.shape[0], 5)[idx]})
+            for f in ("q", "pos_err", "axis_err", "converged", "collision"):
+                getattr(res, f)[idx] = getattr(sub, f)
+        res.converged = res.converged & (res.collision < collision_tol)
+        return res
+
+    def _solve(self, q_init, base_T, point_g, target_w, axes, iters, damping, q_rest, rest_weight, pos_tol, axis_tol,
+               use_col, collision_weight, collision_tol) -> IKResult:
         N = q_init.shape[0]
         kw = dict(dtype=self.dtype, device=self.device)
         q = q_init.to(**kw).clone()
@@ -336,9 +409,7 @@ class SO101Kinematics:
                 rows_r.append(rest_weight * (q - q_rest))
                 rows_J.append(rest_weight * eye)
             if use_col:
-                rc = self.collision_residual(q, base_T)
-                eps = 1e-4
-                Jc = torch.stack([(self.collision_residual(q + eps * eye[:, i], base_T) - rc) / eps for i in range(5)], -1)
+                rc, Jc = self._collision_rows(frames, jax, jorg, base_T, self.collision.margin)
                 rows_r.append(collision_weight * rc)
                 rows_J.append(collision_weight * Jc)
             return torch.cat(rows_r, 1), torch.cat(rows_J, 1), p, G
