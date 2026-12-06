@@ -95,12 +95,42 @@ class AxisTarget:
     dot: float | None = None
 
 
+def _box_points(center: torch.Tensor, half: torch.Tensor, n: int = 3) -> torch.Tensor:
+    """n x n x n grid of points spanning a box (surface and inside)."""
+    g = torch.linspace(-1.0, 1.0, n, dtype=center.dtype)
+    grid = torch.stack(torch.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3)
+    return center + grid * half
+
+
+def _box_sdf(p: torch.Tensor, center: torch.Tensor, half: torch.Tensor) -> torch.Tensor:
+    """Signed distance from points (..., 3) to an axis-aligned box (negative inside)."""
+    d = (p - center).abs() - half
+    return d.clamp_min(0).norm(dim=-1) + d.max(dim=-1).values.clamp_max(0)
+
+
+@dataclass
+class CollisionModel:
+    """Boxes for self-collision checks between the tool (gripper + camera mount) and the arm.
+
+    ``link_boxes``: (frame index, centre, half extents) in that link's frame, where frame -1 is the
+    base and 0..3 are shoulder, upper_arm, lower_arm, wrist. ``tool_boxes``: (centre, half extents) in
+    the gripper frame. Pairs are checked both ways by sampling a grid of points in each box."""
+
+    link_boxes: list
+    tool_boxes: list
+    margin: float = 0.005
+
+    def __post_init__(self):
+        self.tool_pts = torch.cat([_box_points(c, h) for c, h in self.tool_boxes])  # (P, 3) gripper frame
+
+
 @dataclass
 class IKResult:
     q: torch.Tensor  # (N, 5) arm joint positions
     pos_err: torch.Tensor  # (N,) metres
     axis_err: torch.Tensor  # (N,) radians, worst axis
     converged: torch.Tensor  # (N,) bool
+    collision: torch.Tensor | None = None  # (N,) deepest modelled self-penetration, metres
 
 
 @dataclass
@@ -110,6 +140,7 @@ class SO101Kinematics:
     q_lower: torch.Tensor = field(default=None)  # (5,)
     q_upper: torch.Tensor = field(default=None)  # (5,)
     tcp_g: torch.Tensor = field(default=None)  # (3,)
+    collision: CollisionModel | None = None
     dtype: torch.dtype = torch.float64
     device: str = "cpu"
 
@@ -149,6 +180,8 @@ class SO101Kinematics:
             lo.append(math.radians(j.GetLowerLimitAttr().Get()))
             hi.append(math.radians(j.GetUpperLimitAttr().Get()))
         kw = dict(dtype=kwargs.get("dtype", torch.float64), device=kwargs.get("device", "cpu"))
+        if "collision" not in kwargs:
+            kwargs["collision"] = cls._collision_from_stage(stage, robot_prim_path, kw["dtype"])
         return cls(
             joint_pos0=torch.tensor(pos, **kw),
             joint_rot0=quat_xyzw_to_matrix(torch.tensor(quat, **kw)),
@@ -156,6 +189,67 @@ class SO101Kinematics:
             q_upper=torch.tensor(hi, **kw),
             **kwargs,
         )
+
+    @staticmethod
+    def _collision_from_stage(stage, robot_prim_path: str, dtype) -> CollisionModel:
+        """Bounding boxes of the arm links' colliders, and of the gripper + its camera mount (visuals,
+        since the mount may have no collider of its own), each in its body frame."""
+        from pxr import Usd, UsdGeom
+
+        cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.guide])
+
+        def box(path, body):
+            prim, bprim = stage.GetPrimAtPath(path), stage.GetPrimAtPath(f"{robot_prim_path}/{body}")
+            if not prim.IsValid() or not prim.IsActive():
+                return None
+            r = cache.ComputeRelativeBound(prim, bprim).ComputeAlignedRange()
+            if r.IsEmpty():
+                return None
+            lo, hi = torch.tensor(list(r.GetMin()), dtype=dtype), torch.tensor(list(r.GetMax()), dtype=dtype)
+            return (hi + lo) / 2, (hi - lo) / 2
+
+        links = []
+        for i, body in [(-1, "base"), (0, "shoulder"), (1, "upper_arm"), (2, "lower_arm")]:
+            b = box(f"{robot_prim_path}/{body}/collisions", body)
+            if b is not None:
+                links.append((i, *b))
+        tools = []
+        gripper = f"{robot_prim_path}/gripper"
+        for path in [f"{gripper}/collisions", f"{gripper}/visuals/hexnut_camera_mount", f"{gripper}/visuals/camera_mount"]:
+            b = box(path, "gripper")
+            if b is not None:
+                tools.append(b)
+        return CollisionModel(link_boxes=links, tool_boxes=tools)
+
+    # ------------------------------------------------------------------ self-collision
+    def collision_residual(self, q: torch.Tensor, base_T: torch.Tensor, margin: float | None = None) -> torch.Tensor:
+        """(N, K) penetration depths (>= 0) of tool points into link boxes and link points into tool
+        boxes, inflated by ``margin``. All zero means no (modelled) self-collision."""
+        cm = self.collision
+        margin = cm.margin if margin is None else margin
+        frames, _, _ = self.forward(q, base_T)
+        G = frames[:, -1]
+        tool_w = cm.tool_pts.to(G) @ G[:, :3, :3].transpose(1, 2) + G[:, None, :3, 3]  # (N, P, 3)
+        out = []
+        for i, c, h in cm.link_boxes:
+            L = base_T.to(G) if i < 0 else frames[:, i]
+            c, h = c.to(G), h.to(G)
+            # tool points in the link frame vs the link box
+            p_l = (tool_w - L[:, None, :3, 3]) @ L[:, :3, :3]
+            out.append((margin - _box_sdf(p_l, c, h)).clamp_min(0))
+            # link points in the gripper frame vs each tool box
+            lp = _box_points(c, h)
+            lp_w = lp @ L[:, :3, :3].transpose(1, 2) + L[:, None, :3, 3]
+            lp_g = (lp_w - G[:, None, :3, 3]) @ G[:, :3, :3]
+            for tc, th in cm.tool_boxes:
+                out.append((margin - _box_sdf(lp_g, tc.to(G), th.to(G))).clamp_min(0))
+        return torch.cat(out, 1)
+
+    def collision_depth(self, q: torch.Tensor, base_T: torch.Tensor) -> torch.Tensor:
+        """(N,) deepest modelled self-penetration in metres (no margin)."""
+        if self.collision is None:
+            return torch.zeros(q.shape[0], dtype=self.dtype)
+        return self.collision_residual(q.to(self.dtype), base_T.to(self.dtype), margin=0.0).max(1).values
 
     # ------------------------------------------------------------------ forward kinematics
     def forward(self, q: torch.Tensor, base_T: torch.Tensor):
@@ -196,6 +290,9 @@ class SO101Kinematics:
         rest_weight: float = 0.0,
         pos_tol: float = 5e-4,
         axis_tol: float = 0.02,
+        avoid_collisions: bool = True,
+        collision_weight: float = 1.0,
+        collision_tol: float = 1e-3,
     ) -> IKResult:
         """Levenberg-Marquardt IK on the 5 arm joints.
 
@@ -203,7 +300,11 @@ class SO101Kinematics:
         ``AxisTarget`` axis to its world direction, within joint limits.
         Over-constrained targets (more than 5 constraints) are solved in the weighted
         least-squares sense. ``q_rest``/``rest_weight`` add a soft pull to a posture.
+        With a collision model, the gripper and camera mount are kept ``margin`` away from
+        the base, shoulder, upper arm and forearm, and a solution only counts as converged
+        if it is collision-free.
         """
+        use_col = avoid_collisions and self.collision is not None
         N = q_init.shape[0]
         kw = dict(dtype=self.dtype, device=self.device)
         q = q_init.to(**kw).clone()
@@ -234,6 +335,12 @@ class SO101Kinematics:
             if q_rest is not None and rest_weight > 0:
                 rows_r.append(rest_weight * (q - q_rest))
                 rows_J.append(rest_weight * eye)
+            if use_col:
+                rc = self.collision_residual(q, base_T)
+                eps = 1e-4
+                Jc = torch.stack([(self.collision_residual(q + eps * eye[:, i], base_T) - rc) / eps for i in range(5)], -1)
+                rows_r.append(collision_weight * rc)
+                rows_J.append(collision_weight * Jc)
             return torch.cat(rows_r, 1), torch.cat(rows_J, 1), p, G
 
         r, J, _, _ = residual_and_jac(q)
@@ -263,7 +370,11 @@ class SO101Kinematics:
             if c is not None:
                 ang = (ang - math.acos(max(-1.0, min(1.0, c)))).abs()
             axis_err = torch.maximum(axis_err, ang)
-        return IKResult(q=q, pos_err=pos_err, axis_err=axis_err, converged=(pos_err < pos_tol) & (axis_err < axis_tol))
+        converged = (pos_err < pos_tol) & (axis_err < axis_tol)
+        col_depth = self.collision_depth(q, base_T) if self.collision is not None else torch.zeros(N, **kw)
+        if use_col:
+            converged = converged & (col_depth < collision_tol)
+        return IKResult(q=q, pos_err=pos_err, axis_err=axis_err, converged=converged, collision=col_depth)
 
 
 def pose_to_T(pos: torch.Tensor, quat_xyzw: torch.Tensor) -> torch.Tensor:

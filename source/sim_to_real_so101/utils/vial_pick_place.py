@@ -37,6 +37,10 @@ VIAL_BODY_RADIUS = 0.0157
 RACK_SIZE = 0.12
 RACK_TOP_Z = 0.073
 
+# Deepest modelled tool-vs-arm penetration (gripper + camera mount boxes vs base/shoulder/upper/fore-arm
+# boxes, see SO101Kinematics.collision_residual) that still counts as collision-free. The IK keeps a 5 mm margin.
+SELF_COLLISION_TOL = 0.001
+
 JAW_OPEN = 0.40
 JAW_WIDE = 0.55
 JAW_CLOSED = -0.17
@@ -96,8 +100,35 @@ class VialPickPlaceController:
         self.kin = SO101Kinematics.from_stage(stage, robot_path)
         self.gripper_idx = self.robot.body_names.index("gripper")
         self.slots_local = self._read_slots(stage)
-        self.q_home = self._t(self.robot.data.default_joint_pos)[0, :5].to(D).cpu()
+        cm = self.kin.collision
+        self._log("self-collision boxes (centre, size mm): tool " + ", ".join(
+            f"{(c*1000).numpy().round(0).tolist()} {(2*h*1000).numpy().round(0).tolist()}" for c, h in cm.tool_boxes)
+            + " | links " + ", ".join(f"#{i} {(2*h*1000).numpy().round(0).tolist()}" for i, c, h in cm.link_boxes))
+        self.q_home = self._safe_home(self._t(self.robot.data.default_joint_pos)[0, :5].to(D).cpu())
         self.reset()
+
+    def _safe_home(self, q_default):
+        """The env's default pose, or the closest variant of it whose tool clears the arm."""
+        base = self._base_T()
+        d = float(self.kin.collision_depth(q_default[None], base)[0])
+        if d < SELF_COLLISION_TOL:
+            return q_default
+        candidates = []
+        for droll in (math.pi, math.pi / 2, -math.pi / 2):
+            q = q_default.clone()
+            q[4] = (q[4] + droll + math.pi) % (2 * math.pi) - math.pi
+            candidates.append(q)
+        for wrist in (1.2, 0.9, 0.6):
+            q = q_default.clone()
+            q[3] = wrist
+            candidates.append(q)
+        for q in candidates:
+            q = torch.clamp(q, self.kin.q_lower, self.kin.q_upper)
+            if float(self.kin.collision_depth(q[None], base)[0]) < SELF_COLLISION_TOL:
+                self._log(f"default pose puts the tool {d*1000:.0f} mm into the arm; using home {q.numpy().round(2).tolist()}")
+                return q
+        self._log(f"default pose puts the tool {d*1000:.0f} mm into the arm and no nearby variant clears it")
+        return q_default
 
     # ------------------------------------------------------------------ sim state helpers
     @staticmethod
@@ -168,6 +199,8 @@ class VialPickPlaceController:
         self.placed: list[str] = []
         self.failed: list[str] = []
         self.done = False
+        self.max_self_penetration = 0.0
+        self._steps = 0
         self._gen = self._run()
 
     def step(self) -> torch.Tensor:
@@ -183,6 +216,11 @@ class VialPickPlaceController:
         self.bias = (self.bias + self.cfg.integral_gain * (self.q_cmd - q_meas)).clamp(
             -self.cfg.integral_limit, self.cfg.integral_limit
         )
+        # bookkeeping: deepest modelled tool-vs-arm penetration actually reached (measured joints)
+        self._steps += 1
+        if self._steps > 120:  # after the arm has left the env's reset pose
+            depth = float(self.kin.collision_depth(q_meas[None], self._base_T())[0])
+            self.max_self_penetration = max(self.max_self_penetration, depth)
         q_out = torch.clamp(self.q_cmd + self.bias, self.kin.q_lower, self.kin.q_upper)
         action = torch.zeros(1, 6, device=self.device)
         action[0, :5] = q_out.to(action.dtype).to(self.device)
@@ -207,7 +245,7 @@ class VialPickPlaceController:
         N = seeds.shape[0]
         base = self._base_T().expand(N, 4, 4)
         r = self.kin.solve(seeds, base, point_g, target_w, axes, iters=iters)
-        ok = (r.pos_err < n_best_tol[0]) & (r.axis_err < n_best_tol[1])
+        ok = (r.pos_err < n_best_tol[0]) & (r.axis_err < n_best_tol[1]) & (r.collision < SELF_COLLISION_TOL)
         if accept is not None:
             ok = ok & accept(self.kin.gripper_pose(r.q, base))
         ref = self.q_cmd if self.q_cmd is not None else self._q()
@@ -221,14 +259,44 @@ class VialPickPlaceController:
         for _ in range(steps):
             yield q, (self.jaw_cmd if jaw is None else jaw)
 
+    def _path_depth(self, q0, q1, n=24) -> float:
+        """Deepest modelled self-penetration along the straight joint-space path q0 -> q1."""
+        s = torch.linspace(0, 1, n, dtype=D)[:, None]
+        qs = q0[None] + (q1 - q0)[None] * s
+        return float(self.kin.collision_depth(qs, self._base_T().expand(n, 4, 4)).max())
+
+    def _via_pose(self, q0, q1):
+        """A raised, folded-out posture between q0 and q1 that keeps the tool clear of the arm."""
+        best = None
+        for pitch, elbow, wrist in [(0.0, 0.0, 0.0), (-0.3, 0.3, 0.3), (0.2, -0.2, 0.6), (0.0, 0.5, -0.3)]:
+            for roll in (q1[4], q0[4]):
+                via = torch.tensor([(q0[0] + q1[0]) / 2, pitch, elbow, wrist, float(roll)], dtype=D)
+                d = max(self._path_depth(q0, via), self._path_depth(via, q1))
+                if best is None or d < best[0]:
+                    best = (d, via)
+                if d < SELF_COLLISION_TOL:
+                    return via, d
+        return best[1], best[0]
+
     def _move_joints(self, q_goal, duration_s, jaw=None, jaw_goal=None):
         q0 = self.q_cmd.clone()
         j0 = self.jaw_cmd if jaw is None else jaw
         j1 = j0 if jaw_goal is None else jaw_goal
-        n = max(1, int(duration_s / self.env.step_dt))
-        for i in range(1, n + 1):
-            s = _smooth(i / n)
-            yield q0 + (q_goal - q0) * s, j0 + (j1 - j0) * s
+        waypoints = [q_goal]
+        # a move may start in collision (e.g. the env's reset pose) as long as it doesn't go deeper
+        start_depth = float(self.kin.collision_depth(q0[None], self._base_T())[0])
+        if (q_goal - q0).abs().max() > 1e-6 and self._path_depth(q0, q_goal) > start_depth + SELF_COLLISION_TOL:
+            via, d = self._via_pose(q0, q_goal)
+            self._log(f"joint move would clip the arm, going via a raised pose (path clearance {'ok' if d < SELF_COLLISION_TOL else f'{d*1000:.1f} mm deep'})")
+            waypoints = [via, q_goal]
+        n = max(1, int(duration_s / self.env.step_dt / len(waypoints)))
+        start = q0
+        for k, wp in enumerate(waypoints):
+            for i in range(1, n + 1):
+                s = _smooth(i / n)
+                frac = (k + i / n) / len(waypoints)
+                yield start + (wp - start) * s, j0 + (j1 - j0) * frac
+            start = wp
 
     def _move_cart(self, point_g, target_fn, axes_fn, duration_s, jaw=None):
         """Straight-line task-space move. target_fn(s)/axes_fn(s) give the target at s in [0, 1]."""
@@ -307,7 +375,8 @@ class VialPickPlaceController:
                 self.placed.append(name)
             else:
                 self.failed.append(name)
-        self._log(f"finished: placed={self.placed} failed={self.failed}")
+        self._log(f"finished: placed={self.placed} failed={self.failed}, "
+                  f"deepest tool-into-arm penetration (model) {self.max_self_penetration*1000:.1f} mm")
         yield from self._move_joints(self.q_home, 1.5, jaw_goal=JAW_CLOSED)
         yield from self._hold(30)
 

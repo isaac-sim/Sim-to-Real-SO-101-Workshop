@@ -64,6 +64,26 @@ IK targets are expressed in terms of what matters for each stage:
 - **Insert:** vial-bottom position plus "vial axis up", with the vial's pose in the gripper measured after
   the grasp. Rotation about the vial axis is left free.
 
+## Self-collision (camera mount vs the arm)
+
+The robot is simulated with self-collisions off (`enabled_self_collisions=False`), so PhysX lets the gripper and its
+camera mount pass straight through the base, shoulder and arm. The hexnut mount is big enough to do that when the
+arm folds near the base, for example when setting a vial down for the regrasp. The IK avoids it instead of the physics:
+
+- **Collision model.** `SO101Kinematics.from_stage` builds a `CollisionModel` of bounding boxes, read from the
+  robot USD in each body's frame:
+  - **Tool:** the gripper's colliders, and the camera mount's visuals (the camera itself has no collider).
+  - **Arm:** the base, shoulder, upper arm and forearm colliders.
+  - **Excluded:** the wrist link, because the mount is bolted next to it.
+- **In every IK solve.** Penetration between those boxes, inflated by a 5 mm margin, is an extra residual. Its
+  Jacobian is taken by finite differences. A solution only counts as reachable if it is collision-free, so regrasp
+  spots and grasps that would fold the camera into the arm are rejected.
+- **Along joint-space moves.** The straight path between two IK solutions is checked. If it would clip the arm,
+  the move goes through a raised, folded-out posture. The log says
+  `joint move would clip the arm, going via a raised pose`.
+- **At the end.** The episode summary reports the deepest modelled tool-into-arm penetration actually reached. On
+  NoWalls-DR it was 1.8–2.1 mm into the (larger-than-the-part) bounding boxes.
+
 ## Things that bit
 
 | Symptom | Cause | Fix |
