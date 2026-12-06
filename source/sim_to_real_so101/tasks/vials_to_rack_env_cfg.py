@@ -22,7 +22,7 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils import configclass
 from isaaclab.assets import RigidObjectCfg, ArticulationCfg, AssetBaseCfg
 from isaaclab.utils import configclass
-from isaaclab.sensors import ContactSensorCfg
+from isaaclab.sensors import ContactSensorCfg, TiledCameraCfg
 from scipy.spatial.transform import Rotation as _R
 euler_angles_to_quat = lambda a, degrees=True: tuple(_R.from_euler("xyz", a, degrees=degrees).as_quat().tolist())  # Isaac Lab 3.x: xyzw
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
@@ -37,6 +37,7 @@ from sim_to_real_so101.mdp import (
     ROBOT_COLORS,
     randomize_mat_rotation,
     randomize_robot_color,
+    randomize_camera_focal_length,
     any_vial_grasped,
     vial_placed_on_rack,
     vial_placed_on_rack_termination,
@@ -49,6 +50,7 @@ from .task_env_cfg import (
     SO101TaskEnvCfg,
     TaskEventCfg,
     TaskObservationsCfg,
+    camera_object,
 )
 
 assets_path = os.path.dirname(os.path.abspath(assets.__file__))
@@ -338,8 +340,44 @@ room_cfg = AssetBaseCfg(
 )
 
 
+# Robot with TheRobotStudio's SO101 Wrist Cam Hex-Nut Mount (32x32 UVC module) instead of the original wrist
+# camera mount. SO-ARM101-USD-hexnut-cam.usda sublayers SO-ARM101-USD.usd, disables the old mount and bolts the
+# new one onto the wrist roll's two hex-nut recesses (details in the file's doc string).
+hexnut_robot = S0101_CONTACT_GRASP_CFG.replace(
+    prim_path="{ENV_REGEX_NS}/Robot",
+    spawn=S0101_CONTACT_GRASP_CFG.spawn.replace(
+        usd_path=f"{assets_path}/usd/SO-ARM101-USD-hexnut-cam.usda",
+    ),
+)
+
+# Wrist camera on that mount, in the gripper link frame (opengl convention, -Z = view direction):
+# lens in front of the mount's camera plate, 69 mm out from the wrist roll's side face, looking along the
+# gripper towards the jaws, tilted 25.03 deg off the gripper axis by the plate (the old mount was 45 deg).
+# Lens fitted to a frame from the real wrist camera (16:9): HFOV 51.1 deg / VFOV 30.1 deg, matching both the jaw tips'
+# height in the image and the finger widths with this pose. The real image centre sits right of the optical axis
+# (the fixed jaw appears 11% of the width further right than with a centred sensor), modelled as an aperture offset.
+HEXNUT_EGO_FOCAL = 21.92  # mm, with horizontal_aperture 20.955 mm -> HFOV 51.1 deg
+hexnut_camera_ego = camera_object.replace(
+    prim_path="{ENV_REGEX_NS}/Robot/gripper/gripper_cam",
+    height=360,
+    width=640,
+    spawn=camera_object.spawn.replace(
+        focal_length=HEXNUT_EGO_FOCAL,
+        horizontal_aperture=20.955,
+        horizontal_aperture_offset=-2.35,
+    ),
+    offset=TiledCameraCfg.OffsetCfg(
+        pos=(0.0025, 0.06925, -0.00223),
+        rot=euler_angles_to_quat(np.array([-25.03, 0, 0]), degrees=True),
+        convention="opengl",
+    ),
+)
+
+
 @configclass
 class VialsToRackNoWallsSceneCfg(VialsToRackSceneCfg):
+    robot: ArticulationCfg = hexnut_robot.replace()
+    camera_ego = hexnut_camera_ego.replace()
     lightstudio = lightstudio_rig_only.replace()
     room = room_cfg.replace()
     mat: AssetBaseCfg | None = None
@@ -347,20 +385,35 @@ class VialsToRackNoWallsSceneCfg(VialsToRackSceneCfg):
 
 @configclass
 class VialsToRackNoWallsDRSceneCfg(VialsToRackDRSceneCfg):
+    robot: ArticulationCfg = hexnut_robot.replace()
+    camera_ego = hexnut_camera_ego.replace()
     lightstudio = lightstudio_rig_only.replace()
     room = room_cfg.replace()
     mat: AssetBaseCfg | None = None
+
+
+# +-10% around the fitted wrist lens (the base range 12-15 mm was centred on the old 13.5 mm lens)
+hexnut_ego_fov_term = EventTerm(
+    func=randomize_camera_focal_length,
+    mode="reset",
+    params={
+        "focal_length_range": (HEXNUT_EGO_FOCAL * 0.9, HEXNUT_EGO_FOCAL * 1.1),
+        "asset_cfg": SceneEntityCfg("camera_ego"),
+    },
+)
 
 
 @configclass
 class VialsToRackNoWallsEventCfg(VialsToRackEventCfg):
     # the mat is gone, so drop its randomization term
     reset_mat_rotation = None
+    reset_camera_ego_fov = hexnut_ego_fov_term.replace()
 
 
 @configclass
 class VialsToRackNoWallsEventDRCfg(VialsToRackEventDRCfg):
     reset_mat_rotation = None
+    reset_camera_ego_fov = hexnut_ego_fov_term.replace()
 
 
 @configclass
