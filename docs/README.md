@@ -11,11 +11,12 @@ Each page covers one area: what broke, why, and what fixed it.
 
 ## Quick check after any change
 
-Inside the sim container (`teleop`), all six tasks should finish with `SMOKE DONE`:
+Inside the sim container (`teleop`), all eight tasks should finish with `SMOKE DONE`:
 
 ```bash
 for t in Lerobot-So101-Teleop-Base Lerobot-So101-Teleop-Task \
          Lerobot-So101-Teleop-Vials-To-Rack Lerobot-So101-Teleop-Vials-To-Rack-DR \
+         Lerobot-So101-Teleop-Vials-To-Rack-NoWalls Lerobot-So101-Teleop-Vials-To-Rack-NoWalls-DR \
          Lerobot-So101-Teleop-Vials-To-Rack-Eval Lerobot-So101-Teleop-Vials-To-Rack-DR-Eval; do
   python -m sim_to_real_so101.scripts.smoke_test --task "$t" --steps 240 2>&1 | grep SMOKE
 done

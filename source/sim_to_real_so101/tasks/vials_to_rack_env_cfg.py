@@ -311,3 +311,71 @@ class VialsToRackEvalDREnvCfg(VialsToRackDREnvCfg):
     def __post_init__(self) -> None:
         super().__post_init__()
         self.episode_length_s = 450 / 60.0
+
+
+##
+# No-walls variants: no mat and no lightbox box; a 0.74 x 1.20 m table with a beige back wall
+# and a wooden floor 0.75 m below the table top (assets/usd/room.usda).
+##
+
+# lightbox-rig-only.usda references lightbox-simple.usd and deactivates Top/Left/Right/Back/Base.
+# RectLight and camera_mount (D455) are kept, so the lightbox_light and camera_external_D455
+# prim paths still resolve.
+lightstudio_rig_only = AssetBaseCfg(
+    prim_path="{ENV_REGEX_NS}/LightStudio",
+    spawn=sim_utils.UsdFileCfg(
+        usd_path=f"{assets_path}/usd/lightbox-rig-only.usda",
+    ),
+    init_state=AssetBaseCfg.InitialStateCfg(pos=(-0.1, 0, 0.0257)),
+)
+
+# Table + back wall + floor, authored in env coordinates (dimensions are documented in the file).
+room_cfg = AssetBaseCfg(
+    prim_path="{ENV_REGEX_NS}/Room",
+    spawn=sim_utils.UsdFileCfg(
+        usd_path=f"{assets_path}/usd/room.usda",
+    ),
+)
+
+
+@configclass
+class VialsToRackNoWallsSceneCfg(VialsToRackSceneCfg):
+    lightstudio = lightstudio_rig_only.replace()
+    room = room_cfg.replace()
+    mat: AssetBaseCfg | None = None
+
+
+@configclass
+class VialsToRackNoWallsDRSceneCfg(VialsToRackDRSceneCfg):
+    lightstudio = lightstudio_rig_only.replace()
+    room = room_cfg.replace()
+    mat: AssetBaseCfg | None = None
+
+
+@configclass
+class VialsToRackNoWallsEventCfg(VialsToRackEventCfg):
+    # the mat is gone, so drop its randomization term
+    reset_mat_rotation = None
+
+
+@configclass
+class VialsToRackNoWallsEventDRCfg(VialsToRackEventDRCfg):
+    reset_mat_rotation = None
+
+
+@configclass
+class VialsToRackNoWallsEnvCfg(VialsToRackEnvCfg):
+    """
+    Vials to rack on the bare lightbox base: no mat, no walls/ceiling.
+    """
+    scene: VialsToRackNoWallsSceneCfg = VialsToRackNoWallsSceneCfg()
+    events: VialsToRackNoWallsEventCfg = VialsToRackNoWallsEventCfg()
+
+
+@configclass
+class VialsToRackNoWallsDREnvCfg(VialsToRackDREnvCfg):
+    """
+    No-walls variant with Domain Randomization (HDRI sky light is now visible behind the table).
+    """
+    scene: VialsToRackNoWallsDRSceneCfg = VialsToRackNoWallsDRSceneCfg()
+    events: VialsToRackNoWallsEventDRCfg = VialsToRackNoWallsEventDRCfg()

@@ -134,6 +134,7 @@ You can either download them ahead of time, or as you get to them in the course.
 #### Tasks
 - `Lerobot-So101-Teleop-Vials-To-Rack` - Main task for the workshop - pick up the vial and place it in the yellow rack
 - `Lerobot-So101-Teleop-Vials-To-Rack-DR` - Same as above but with domain randomization
+- `Lerobot-So101-Teleop-Vials-To-Rack-NoWalls` / `-NoWalls-DR` - Same tasks on a 74 x 120 cm table with a beige back wall and a wooden floor (no mat, no lightbox box)
 
 #### Eval
 - `Lerobot-So101-Teleop-Vials-To-Rack-Eval` - Evaluation without domain randomization (fixed orange robot, no lighting/mat DR)
