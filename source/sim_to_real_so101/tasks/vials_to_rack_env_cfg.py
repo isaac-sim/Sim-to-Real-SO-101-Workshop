@@ -37,6 +37,8 @@ from sim_to_real_so101.mdp import (
     ROBOT_COLORS,
     randomize_mat_rotation,
     randomize_robot_color,
+    VIAL_CAP_COLORS,
+    randomize_vial_cap_color,
     randomize_camera_focal_length,
     any_vial_grasped,
     vial_placed_on_rack,
@@ -170,6 +172,15 @@ class VialsToRackEventDRCfg(VialsToRackEventCfg):
         mode="reset",
         params={
             "color_names": list(ROBOT_COLORS.keys()),
+        },
+    )
+
+    reset_vial_cap_color = EventTerm(
+        func=randomize_vial_cap_color,
+        mode="reset",
+        params={
+            "vials": ["vial_1", "vial_2", "vial_3"],
+            "color_names": list(VIAL_CAP_COLORS.keys()),
         },
     )
 

@@ -74,6 +74,31 @@ def randomize_robot_color(env,
         material_prim = sim_utils.find_matching_prims(material_prim_path)[0]
         material_prim.GetAttribute("inputs:diffuse_color_constant").Set(selected_color)
 
+
+# Vial cap colors matching the printed caps. "blue" is the cap color authored in Vial_opaque.usda;
+# "pink" keeps the blue's saturation and brightness (HSV s=0.851, v=0.814) with the hue moved to 330 deg.
+# Replace a value with the measured filament color to match the real caps more closely.
+VIAL_CAP_COLORS = {
+    "blue": (0.122, 0.322, 0.814),
+    "pink": (0.814, 0.122, 0.468),
+}
+
+
+def randomize_vial_cap_color(
+    env,
+    env_ids: torch.Tensor | None,
+    vials: list[str],
+    color_names: list[str] = list(VIAL_CAP_COLORS.keys()),
+    cap_shader_path: str = "/Looks/Vial_cap/Shader",
+):
+    """On reset, give each vial's cap an independently chosen color from VIAL_CAP_COLORS."""
+    with Sdf.ChangeBlock():
+        for vial_name in vials:
+            for shader in sim_utils.find_matching_prims(env.scene[vial_name].cfg.prim_path + cap_shader_path):
+                idx = torch.randint(0, len(color_names), (1,), device="cpu").item()
+                shader.GetAttribute("inputs:diffuse_color_constant").Set(Gf.Vec3f(*VIAL_CAP_COLORS[color_names[idx]]))
+
+
 def randomize_mat_rotation(
     env,
     env_ids: torch.Tensor | None,
